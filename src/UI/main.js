@@ -590,73 +590,134 @@ $(function () {
       dataType: "json",
     });
 
-    let i = 0;
+    // Group tiles into batches for parallel processing
+    const batchSize = Math.max(1, Math.min(50, numThreads * 6)); // Batch size based on threads, max 50
+    const tileBatches = [];
+
+    for (let i = 0; i < allTiles.length; i += batchSize) {
+      tileBatches.push(allTiles.slice(i, i + batchSize));
+    }
+
+    let processedTiles = 0;
+    let activeLayers = [];
+
     var iterator = async.eachLimit(
-      allTiles,
-      numThreads,
-      function (item, done) {
+      tileBatches,
+      1, // Process one batch at a time to avoid overwhelming the server
+      function (batch, done) {
         if (cancellationToken) {
           return;
         }
 
-        var boxLayer = previewRect(item);
+        // Preview all tiles in the batch
+        const batchLayers = batch.map((item) => previewRect(item));
+        activeLayers = activeLayers.concat(batchLayers);
 
-        var url = "/download-tile";
+        // Prepare tiles data for the batch request
+        const tilesData = batch.map((item) => ({
+          x: item.x,
+          y: item.y,
+          z: item.z,
+          quad: generateQuadKey(item.x, item.y, item.z),
+        }));
 
         var data = new FormData();
-        data.append("x", item.x);
-        data.append("y", item.y);
-        data.append("z", item.z);
-        data.append("quad", generateQuadKey(item.x, item.y, item.z));
+        data.append("tiles", JSON.stringify(tilesData));
+        data.append("maxWorkers", numThreads);
         data.append("outputDirectory", outputDirectory);
         data.append("outputFile", outputFile);
         data.append("outputType", outputType);
         data.append("outputScale", outputScale);
         data.append("timestamp", timestamp);
         data.append("source", source);
-        data.append("bounds", boundsArray.join(","));
-        data.append("center", centerArray.join(","));
 
         var request = $.ajax({
-          url: url,
+          url: "/download-tiles",
           async: true,
-          timeout: 30 * 1000,
+          timeout: 120 * 1000, // Increased timeout for batch requests
           type: "post",
           contentType: false,
           processData: false,
           data: data,
           dataType: "json",
         })
-          .done(function (data) {
+          .done(function (response) {
             if (cancellationToken) {
               return;
             }
 
-            if (data.code == 200) {
-              showTinyTile(data.image);
-              logItem(item.x, item.y, item.z, data.message);
-            } else {
+            // Process individual tile results (log errors only for performance)
+            if (response.results && Array.isArray(response.results)) {
+              var successCount = 0;
+              var errorCount = 0;
+              var errors = [];
+
+              response.results.forEach(function (tileResult) {
+                if (tileResult.code == 200) {
+                  successCount++;
+                  if (tileResult.image) {
+                    // showTinyTile(tileResult.image);
+                  }
+                  // Only log successful tiles in debug mode to avoid performance issues
+                  if (response.results.length <= 10) {
+                    logItem(
+                      tileResult.x,
+                      tileResult.y,
+                      tileResult.z,
+                      tileResult.message
+                    );
+                  }
+                } else {
+                  errorCount++;
+                  // Always log errors, but collect them to batch
+                  errors.push(
+                    `${tileResult.x},${tileResult.y},${tileResult.z}: ${tileResult.code} Error`
+                  );
+                }
+              });
+
+              // Log batch summary
+              logItemRaw(
+                `Batch completed: ${successCount} successful, ${errorCount} errors (${response.maxWorkers} workers)`
+              );
+
+              // Log errors in batches if any
+              if (errors.length > 0) {
+                if (errors.length <= 5) {
+                  // Log individual errors if few
+                  errors.forEach((error) => logItemRaw("ERROR: " + error));
+                } else {
+                  // Log summary if many errors
+                  logItemRaw(
+                    `ERRORS: ${errors.length} tiles failed (showing first 3):`
+                  );
+                  errors
+                    .slice(0, 3)
+                    .forEach((error) => logItemRaw("  " + error));
+                }
+              }
+            }
+          })
+          .fail(function (jqXHR, textStatus, errorThrown) {
+            if (cancellationToken) {
+              return;
+            }
+
+            batch.forEach(function (item) {
               logItem(
                 item.x,
                 item.y,
                 item.z,
-                data.code + " Error downloading tile"
+                "Error while relaying tile batch"
               );
-            }
+            });
           })
-          .fail(function (data, textStatus, errorThrown) {
-            if (cancellationToken) {
-              return;
-            }
+          .always(function () {
+            // Remove preview layers for this batch
+            batchLayers.forEach((layerId) => removeLayer(layerId));
 
-            logItem(item.x, item.y, item.z, "Error while relaying tile");
-            //allTiles.push(item);
-          })
-          .always(function (data) {
-            i++;
-
-            removeLayer(boxLayer);
-            updateProgress(i, allTiles.length);
+            processedTiles += batch.length;
+            updateProgress(processedTiles, allTiles.length);
 
             done();
 
@@ -680,7 +741,10 @@ $(function () {
         });
 
         updateProgress(allTiles.length, allTiles.length);
-        logItemRaw("All requests are done");
+        logItemRaw("All batch requests are done");
+
+        // Flush any remaining log entries
+        flushLogBuffer();
 
         $("#stop-button").html("FINISH");
       }
@@ -698,18 +762,59 @@ $(function () {
     );
   }
 
+  // Efficient logging with batching and size limits
+  var logBuffer = [];
+  var logUpdateTimeout = null;
+  var MAX_LOG_LINES = 1000; // Keep only last 1000 lines
+  var LOG_BATCH_DELAY = 100; // ms to batch log updates
+
   function logItem(x, y, z, text) {
     logItemRaw(x + "," + y + "," + z + " : " + text);
   }
 
   function logItemRaw(text) {
-    var logger = $("#log-view");
-    logger.val(logger.val() + "\n" + text);
+    logBuffer.push(text);
 
+    // Batch updates to avoid DOM thrashing
+    if (logUpdateTimeout) {
+      clearTimeout(logUpdateTimeout);
+    }
+
+    logUpdateTimeout = setTimeout(flushLogBuffer, LOG_BATCH_DELAY);
+  }
+
+  function flushLogBuffer() {
+    if (logBuffer.length === 0) return;
+
+    var logger = $("#log-view");
+    var currentText = logger.val();
+    var lines = currentText ? currentText.split("\n") : [];
+
+    // Add new lines from buffer
+    lines = lines.concat(logBuffer);
+
+    // Trim to MAX_LOG_LINES (keep most recent)
+    if (lines.length > MAX_LOG_LINES) {
+      lines = lines.slice(-MAX_LOG_LINES);
+    }
+
+    // Update textarea in one operation
+    logger.val(lines.join("\n"));
+
+    // Scroll to bottom
     logger.scrollTop(logger[0].scrollHeight);
+
+    // Clear buffer
+    logBuffer = [];
+    logUpdateTimeout = null;
   }
 
   function clearLogs() {
+    logBuffer = [];
+    if (logUpdateTimeout) {
+      clearTimeout(logUpdateTimeout);
+      logUpdateTimeout = null;
+    }
     var logger = $("#log-view");
     logger.val("");
   }
